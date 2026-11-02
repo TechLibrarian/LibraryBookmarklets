@@ -34,7 +34,7 @@
         { name: 'Fantasy', prefix: 'Middle Grade - Fantasy - ' },
         { name: 'Historical', prefix: 'Middle Grade - Historical - ' },
         { name: 'Mystery', prefix: 'Middle Grade - Mystery - ' },
-        { name: 'Novels In Verse', prefix: 'Middle Grade - Novels In Verse - ' },
+        { name: 'Novels In Verse', prefix: 'Middle Grade - Novels In Verse -' },
         { name: 'Realistic', prefix: 'Middle Grade - Realistic - ' },
         { name: 'Scary', prefix: 'Middle Grade - Scary - ' },
         { name: 'Sci-Fi', prefix: 'Middle Grade - Sci-Fi - ' },
