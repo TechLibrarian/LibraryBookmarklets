@@ -1,0 +1,87 @@
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function writeNativeValue(el, val) {
+  el.focus();
+  el.click();
+  const proto = el.tagName === 'TEXTAREA'
+    ? HTMLTextAreaElement.prototype
+    : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  if (setter) {
+    setter.call(el, val);
+  } else {
+    el.value = val;
+  }
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+async function setFlutterInput(ariaLabel, val) {
+  const el = document.querySelector(
+    `flt-semantics input[aria-label="${ariaLabel}"], flt-semantics textarea[aria-label="${ariaLabel}"]`
+  );
+  if (!el) throw new Error(`Could not find input: ${ariaLabel}`);
+  writeNativeValue(el, val);
+  await sleep(60);
+  el.blur();
+  await sleep(40);
+}
+
+function findDropdownBtn(fieldLabel) {
+  return Array.from(document.querySelectorAll('flt-semantics[role="button"]')).find(el => {
+    const t = (el.textContent || '').trim();
+    return t === fieldLabel || t.startsWith(fieldLabel + '\n');
+  });
+}
+
+async function selectFlutterDropdown(fieldLabel, optionLabel) {
+  const btn = findDropdownBtn(fieldLabel);
+  if (!btn) throw new Error(`Could not find dropdown: ${fieldLabel}`);
+
+  // Skip if already set to the target value
+  if ((btn.textContent || '').trim() === `${fieldLabel}\n${optionLabel}`) return;
+
+  btn.click();
+
+  // Wait for popup menu to mount
+  for (let i = 0; i < 20; i++) {
+    await sleep(50);
+    if (document.querySelector('flt-semantics[role="menu"], flt-semantics[role="menuitem"]')) break;
+  }
+
+  const findMatch = () =>
+    Array.from(document.querySelectorAll('flt-semantics[role="menuitem"]')).find(
+      m => ((m.getAttribute('aria-label') || m.textContent || '').trim()) === optionLabel
+    );
+
+  let item = findMatch();
+
+  // If the option is off-screen in Flutter's virtualized list, type into the popup filter box
+  if (!item) {
+    const filterBox =
+      document.activeElement && document.activeElement.placeholder === 'Filter list...'
+        ? document.activeElement
+        : Array.from(
+            document.querySelectorAll('textarea[placeholder="Filter list..."], input[placeholder="Filter list..."]')
+          ).find(el => parseFloat(el.style.top) > -1000);
+
+    if (filterBox) {
+      writeNativeValue(filterBox, optionLabel);
+      for (let i = 0; i < 15; i++) {
+        await sleep(50);
+        item = findMatch();
+        if (item) break;
+      }
+    }
+  }
+
+  if (!item) throw new Error(`Could not find option "${optionLabel}" in ${fieldLabel}`);
+
+  item.click();
+
+  // Wait for popup to close before moving to the next field
+  for (let i = 0; i < 15; i++) {
+    await sleep(50);
+    if (!document.querySelector('flt-semantics[role="menu"]')) break;
+  }
+}
