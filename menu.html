@@ -257,7 +257,7 @@
         isRepeat,
         label: settings.callNumberPrefix
       });
-      window.close();
+      //window.close();
     } catch (err) {
       busy = false;
       showDebug(err.message);
@@ -270,7 +270,7 @@
       const saved = raw ? JSON.parse(raw) : null;
       if (!saved || !saved.settings) {
         alert('No saved cataloging selection found. Run Stax Cat Menu once first.');
-        window.close();
+        //window.close();
         return;
       }
       await window.setFields(saved.settings, !!saved.isPictureBook, true);
