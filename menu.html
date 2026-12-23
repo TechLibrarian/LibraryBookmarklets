@@ -31,6 +31,10 @@
   .item-btn.active {
     background: #0b3d91; outline: 3px solid #FFD700; outline-offset: -3px; font-weight: bold;
   }
+  #working {
+    display: none; flex: 1; align-items: center; justify-content: center;
+    text-align: center; font-size: 14px; font-weight: 600; color: #0b3d91;
+  }
   .footer { margin-top: 10px; display: flex; gap: 6px; flex-wrap: wrap; }
   .nav-btn {
     flex: 1; padding: 8px; color: #fff; border: none; border-radius: 5px;
@@ -40,7 +44,11 @@
   #cancelBtn { background: #f44336; }
   #dbgBtn { width: 100%; padding: 6px; background: #555; font-size: 11px; font-weight: normal; }
   #dbgPane { display: none; flex-direction: column; flex: 1; gap: 8px; }
-  #dbgText { flex: 1; width: 100%; font-family: monospace; font-size: 11px; padding: 8px; }
+  #dbgText {
+    flex: 1; width: 100%; font-family: monospace; font-size: 11px;
+    padding: 8px; border: 1px solid #ccc; border-radius: 4px; background: #fff;
+  }
+  .dbg-actions { display: flex; gap: 6px; }
 </style>
 </head>
 <body>
@@ -48,13 +56,17 @@
   <h2 id="title">Loading...</h2>
   <input id="search" type="text" placeholder="Type to filter..." autocomplete="off">
   <div id="list"></div>
+  <div id="working">Applying fields to Stax...</div>
 
   <div id="dbgPane">
     <textarea id="dbgText" readonly></textarea>
-    <button class="nav-btn" style="background:#0b3d91;flex:none" id="copyDbgBtn">Copy Log to Clipboard</button>
+    <div class="dbg-actions">
+      <button class="nav-btn" style="background:#0b3d91" id="copyDbgBtn">Copy Log to Clipboard</button>
+      <button class="nav-btn" style="background:#4CAF50" id="dlDbgBtn">Download .txt</button>
+    </div>
   </div>
 
-  <div class="footer">
+  <div class="footer" id="footer">
     <button id="backBtn" class="nav-btn">← Back</button>
     <button id="cancelBtn" class="nav-btn">Cancel</button>
     <button id="dbgBtn" class="nav-btn">View Connection / Debug Log</button>
@@ -62,14 +74,29 @@
 
 <script>
 (() => {
-  const STAX_ORIGIN = 'https://stax.atriuum.com';
+  const IS_REPEAT = new URLSearchParams(location.search).get('mode') === 'repeat';
   const statusEl = document.getElementById('status');
   const titleEl = document.getElementById('title');
   const searchEl = document.getElementById('search');
   const listEl = document.getElementById('list');
+  const workingEl = document.getElementById('working');
   const backBtn = document.getElementById('backBtn');
   const dbgPane = document.getElementById('dbgPane');
   const dbgText = document.getElementById('dbgText');
+  const copyDbgBtn = document.getElementById('copyDbgBtn');
+
+  try {
+    if (IS_REPEAT) window.resizeTo(350, 190);
+    else window.resizeTo(380, 600);
+  } catch (e) {}
+
+  if (IS_REPEAT) {
+    searchEl.hidden = true;
+    listEl.hidden = true;
+    workingEl.style.display = 'flex';
+    workingEl.textContent = 'Repeating last selection...';
+    titleEl.textContent = 'Stax Repeat';
+  }
 
   let labels = {
     staxFields: {
@@ -87,33 +114,53 @@
 
   let menuStack = [];
   let selectedIndex = -1;
-  let lastPingReport = { note: 'Waiting for Stax tab response...' };
+  let lastError = null;
+  let busy = false;
+
+  function showDebug(errMsg) {
+    if (errMsg) lastError = errMsg;
+    try { window.resizeTo(650, 540); window.focus(); } catch (e) {}
+    searchEl.hidden = true;
+    listEl.hidden = true;
+    workingEl.style.display = 'none';
+    dbgPane.style.display = 'flex';
+    if (lastError) {
+      statusEl.className = 'err';
+      statusEl.textContent = lastError;
+      titleEl.textContent = 'Stax Cataloging Error';
+    } else {
+      titleEl.textContent = 'Connection / Debug Log';
+    }
+    dbgText.value = window.StaxDriver
+      ? window.StaxDriver.formatDebugReport(lastError)
+      : ('Driver failed to load.\nError: ' + (lastError || 'Unknown'));
+    dbgText.focus();
+    dbgText.select();
+  }
 
   window.registerStaxConfig = cfg => {
     labels = { ...labels, ...cfg, staxFields: { ...labels.staxFields, ...(cfg.staxFields || {}) } };
-    if (window.opener) {
-      window.opener.postMessage({
-        type: 'stax-ping',
-        prefixField: labels.staxFields.prefixInput,
-        circField: labels.staxFields.circDropdown
-      }, STAX_ORIGIN);
-    } else {
+    if (!window.opener) {
       statusEl.className = 'err';
       statusEl.textContent = 'Not launched from Stax bookmarklet.';
+      return;
+    }
+    if (!IS_REPEAT) {
+      window.StaxDriver.prepare(labels.staxFields).then(res => {
+        if (busy) return;
+        if (res.ok) {
+          statusEl.className = 'ok';
+          statusEl.textContent = '✓ Connected to Stax Holdings';
+        } else {
+          statusEl.className = 'err';
+          statusEl.textContent = 'Holdings fields not detected — open a Holding first.';
+        }
+      }).catch(err => {
+        statusEl.className = 'err';
+        statusEl.textContent = err.message;
+      });
     }
   };
-
-  window.addEventListener('message', e => {
-    if (e.origin !== STAX_ORIGIN || e.data?.type !== 'stax-ready') return;
-    lastPingReport = e.data;
-    if (e.data.ok) {
-      statusEl.className = 'ok';
-      statusEl.textContent = '✓ Connected to Stax Holdings';
-    } else {
-      statusEl.className = 'err';
-      statusEl.textContent = 'Holdings fields not detected — open a Holding record first.';
-    }
-  });
 
   function visibleButtons() {
     return Array.from(listEl.querySelectorAll('.item-btn')).filter(b => !b.hidden);
@@ -127,11 +174,13 @@
   }
 
   function renderCurrent() {
+    if (IS_REPEAT) return;
     const cur = menuStack[menuStack.length - 1];
     if (!cur) return;
     dbgPane.style.display = 'none';
-    searchEl.style.display = 'block';
-    listEl.style.display = 'block';
+    workingEl.style.display = 'none';
+    searchEl.hidden = false;
+    listEl.hidden = false;
     titleEl.textContent = cur.title;
     backBtn.style.display = menuStack.length > 1 ? 'block' : 'none';
     listEl.innerHTML = '';
@@ -151,10 +200,11 @@
   window.createFilterableMenu = (title, items, isRoot = false) => {
     if (isRoot) menuStack = [];
     menuStack.push({ title, items });
-    renderCurrent();
+    if (!IS_REPEAT) renderCurrent();
   };
 
-  window.setFields = (settings, isPictureBook = false) => {
+  window.setFields = async (settings, isPictureBook = false, isRepeat = false) => {
+    if (busy) return;
     const F = labels.staxFields;
     const circLabel = labels.circTypeLabels[settings.circType];
     const reportLabel = (settings.reportClass !== undefined && settings.reportClass !== '')
@@ -191,14 +241,43 @@
       }
     }
 
-    window.opener.postMessage({
-      type: 'stax-run',
-      steps,
-      save: { settings, isPictureBook, steps }
-    }, STAX_ORIGIN);
+    busy = true;
+    searchEl.hidden = true;
+    listEl.hidden = true;
+    backBtn.style.display = 'none';
+    workingEl.style.display = 'flex';
+    workingEl.textContent = (isRepeat ? 'Repeating: ' : 'Applying: ') + (settings.callNumberPrefix || 'fields');
+    statusEl.className = '';
+    statusEl.textContent = 'Working in Stax...';
 
-    setTimeout(() => window.close(), 30);
+    try {
+      await window.StaxDriver.applySelection({
+        steps,
+        save: { settings, isPictureBook },
+        isRepeat,
+        label: settings.callNumberPrefix
+      });
+      window.close();
+    } catch (err) {
+      busy = false;
+      showDebug(err.message);
+    }
   };
+
+  async function runRepeatMode() {
+    try {
+      const raw = await window.StaxDriver.getStorage('lastCatalogSettings');
+      const saved = raw ? JSON.parse(raw) : null;
+      if (!saved || !saved.settings) {
+        alert('No saved cataloging selection found. Run Stax Cat Menu once first.');
+        window.close();
+        return;
+      }
+      await window.setFields(saved.settings, !!saved.isPictureBook, true);
+    } catch (err) {
+      showDebug(err.message);
+    }
+  }
 
   searchEl.addEventListener('input', () => {
     const tokens = searchEl.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
@@ -213,7 +292,7 @@
 
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') { e.preventDefault(); window.close(); return; }
-    if (dbgPane.style.display === 'flex') return;
+    if (busy || dbgPane.style.display === 'flex' || IS_REPEAT) return;
     const vb = visibleButtons();
     if (e.key === 'Enter' && vb.length > 0) {
       e.preventDefault();
@@ -230,30 +309,45 @@
   });
 
   backBtn.onclick = () => {
-    if (menuStack.length > 1) { menuStack.pop(); renderCurrent(); }
+    if (!busy && menuStack.length > 1) { menuStack.pop(); renderCurrent(); }
   };
   document.getElementById('cancelBtn').onclick = () => window.close();
   document.getElementById('dbgBtn').onclick = () => {
-    const showing = dbgPane.style.display === 'flex';
-    if (showing) { renderCurrent(); return; }
-    searchEl.style.display = 'none';
-    listEl.style.display = 'none';
-    dbgPane.style.display = 'flex';
-    titleEl.textContent = 'Connection / Debug Info';
-    dbgText.value = JSON.stringify(lastPingReport, null, 2);
+    if (dbgPane.style.display === 'flex' && !IS_REPEAT && !lastError) {
+      try { window.resizeTo(380, 600); } catch (e) {}
+      renderCurrent();
+      return;
+    }
+    showDebug(null);
   };
-  document.getElementById('copyDbgBtn').onclick = async () => {
+  copyDbgBtn.onclick = async () => {
     await navigator.clipboard.writeText(dbgText.value);
-    document.getElementById('copyDbgBtn').textContent = 'Copied!';
+    copyDbgBtn.textContent = 'Copied!';
+    setTimeout(() => { copyDbgBtn.textContent = 'Copy Log to Clipboard'; }, 2000);
+  };
+  document.getElementById('dlDbgBtn').onclick = () => {
+    const blob = new Blob([dbgText.value], { type: 'text/plain' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'stax-debug-' + Date.now() + '.txt';
+    a.click();
   };
 
-  const script = document.createElement('script');
-  script.src = './StaxCatMenu.js?v=' + Date.now();
-  script.onerror = () => {
-    statusEl.className = 'err';
-    statusEl.textContent = 'Could not load StaxCatMenu.js from GitHub Pages.';
-  };
-  document.body.appendChild(script);
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = resolve;
+      s.onerror = () => reject(new Error('Failed to load ' + src));
+      document.body.appendChild(s);
+    });
+  }
+
+  const ts = Date.now();
+  loadScript('./stax-driver.js?v=' + ts)
+    .then(() => loadScript('./StaxCatMenu.js?v=' + ts))
+    .then(() => { if (IS_REPEAT) runRepeatMode(); })
+    .catch(err => showDebug(err.message));
 })();
 </script>
 </body>
