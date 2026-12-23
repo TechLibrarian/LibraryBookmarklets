@@ -60,6 +60,22 @@
     return Array.isArray(el.anc) && el.anc.some(a => a.role === 'dialog');
   }
 
+  function isFilterInput(el, filterPlaceholder = 'Filter list...') {
+    if (!el) return false;
+    const ph = norm(el.ph || (el.at && el.at.placeholder));
+    return ph === filterPlaceholder || /filter list/i.test(ph);
+  }
+
+  function overlapsField(a, b) {
+    if (!a || !b || a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0) return false;
+    const cx = a.x + a.w / 2;
+    const cy = a.y + a.h / 2;
+    if (cx >= b.x - 8 && cx <= b.x + b.w + 8 && cy >= b.y - 8 && cy <= b.y + b.h + 8) return true;
+    const ox = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+    const oy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+    return ox > 10 && oy > 6;
+  }
+
   function extractLines(el) {
     if (!el) return [];
     const parse = list => {
@@ -178,30 +194,6 @@
     return matches.pop() || null;
   }
 
-  async function findLiveTextHostInput() {
-    const act = await rpc('active');
-    if (
-      act &&
-      (act.tag === 'INPUT' || act.tag === 'TEXTAREA') &&
-      Array.isArray(act.anc) &&
-      act.anc.some(a => (a.tag || '').toUpperCase() === 'FLT-TEXT-EDITING-HOST')
-    ) {
-      return act;
-    }
-    const hostIns = await rpc('query', {
-      sel: 'flt-text-editing-host input, flt-text-editing-host textarea',
-      limit: 5
-    });
-    return hostIns.pop() || null;
-  }
-
-  async function findNativeSemInput(sem) {
-    if (!sem) return null;
-    if (sem.tag === 'INPUT' || sem.tag === 'TEXTAREA') return sem;
-    const inner = await rpc('query', { sel: 'input, textarea', rootId: sem.id, limit: 3 });
-    return inner.length ? inner[0] : null;
-  }
-
   async function tapFlutterCanvasAt(cx, cy) {
     const surfaces = await rpc('query', {
       sel: 'canvas, flt-scene-host, flt-canvas-container',
@@ -245,120 +237,207 @@
     return true;
   }
 
+  function inputSelFor(ariaLabel) {
+    const q = escAttr(ariaLabel);
+    return (
+      'flt-semantics input[aria-label="' + q + '"], ' +
+      'flt-semantics textarea[aria-label="' + q + '"], ' +
+      'flt-semantics[aria-label="' + q + '"]'
+    );
+  }
+
+  function nativeInputSelFor(ariaLabel) {
+    const q = escAttr(ariaLabel);
+    return (
+      'flt-semantics input[aria-label="' + q + '"], ' +
+      'flt-semantics textarea[aria-label="' + q + '"]'
+    );
+  }
+
+  async function defocusInput(ariaLabel) {
+    const act = await rpc('active');
+    if (act && (act.tag === 'INPUT' || act.tag === 'TEXTAREA')) {
+      try { await rpc('act', { id: act.id, fn: 'blur' }); } catch (e) {}
+    }
+
+    const candidates = ['Call No. Suffix', 'Call No. Middle', 'Call No. Prefix']
+      .filter(lb => lb !== ariaLabel);
+
+    for (const otherLb of candidates) {
+      const otherSel = inputSelFor(otherLb);
+      const matches = (await rpc('query', { sel: otherSel })).filter(el => !inDialog(el) && el.vis);
+      if (matches.length) {
+        const other = matches.pop();
+        const ox = Math.round(other.rect.x + other.rect.w / 2);
+        const oy = Math.round(other.rect.y + other.rect.h / 2);
+        await tapFlutterCanvasAt(ox, oy);
+        const fresh = (await rpc('query', { sel: otherSel })).filter(el => !inDialog(el));
+        if (fresh.length) {
+          const target = fresh.pop();
+          try {
+            await rpc('act', { id: target.id, fn: 'focus' });
+            await rpc('act', { id: target.id, fn: 'click' });
+          } catch (e) {}
+        }
+        await sleep(55);
+        return other.rect;
+      }
+    }
+    return null;
+  }
+
+  async function readSemanticsInputValue(ariaLabel) {
+    const natMatches = (await rpc('query', { sel: nativeInputSelFor(ariaLabel) }))
+      .filter(el => !inDialog(el));
+    if (natMatches.length) return natMatches.pop().val;
+
+    const semMatches = (await rpc('query', { sel: inputSelFor(ariaLabel) }))
+      .filter(el => !inDialog(el));
+    if (!semMatches.length) return null;
+    const sem = semMatches.pop();
+    if (sem.tag === 'INPUT' || sem.tag === 'TEXTAREA') return sem.val;
+    const inner = await rpc('query', { sel: 'input, textarea', rootId: sem.id, limit: 3 });
+    if (inner.length) return inner[0].val;
+    return null;
+  }
+
   async function setFlutterInput(ariaLabel, val) {
     const strVal = String(val ?? '');
     dlog('setInput:start', { ariaLabel, val: strVal });
     await waitForFlutterReady(3000);
-    const q = escAttr(ariaLabel);
-    const sel =
-      'flt-semantics input[aria-label="' + q + '"], ' +
-      'flt-semantics textarea[aria-label="' + q + '"], ' +
-      'flt-semantics[aria-label="' + q + '"]';
+    const sel = inputSelFor(ariaLabel);
+    const natSel = nativeInputSelFor(ariaLabel);
 
     let sem = null;
     for (let i = 0; i < 40; i++) {
-      const raw = await rpc('query', { sel });
-      const matches = raw.filter(el => !inDialog(el));
+      const matches = (await rpc('query', { sel })).filter(el => !inDialog(el));
       if (matches.length) { sem = matches.pop(); break; }
       await sleep(50);
     }
     if (!sem) throw new Error('Could not find input: ' + ariaLabel);
 
-    await rpc('act', { id: sem.id, fn: 'scroll' });
-    await sleep(40);
-
-    const scrolled = (await rpc('query', { sel })).filter(el => !inDialog(el));
-    if (scrolled.length) sem = scrolled.pop();
-
-    const cx = Math.round(sem.rect.x + sem.rect.w / 2);
-    const cy = Math.round(sem.rect.y + sem.rect.h / 2);
-
-    const tapped = (sem.rect.w > 0 && sem.rect.h > 0)
-      ? await tapFlutterCanvasAt(cx, cy)
-      : false;
-    await sleep(75);
-
-    const postTap = (await rpc('query', { sel })).filter(el => !inDialog(el));
-    if (postTap.length) sem = postTap.pop();
-
-    let hostIn = await findLiveTextHostInput();
-    let natSem = await findNativeSemInput(sem);
-
-    if (!hostIn) {
-      if (natSem) {
-        await rpc('act', {
-          id: natSem.id,
-          fn: 'setVal',
-          val: natSem.val,
-          events: ['focus', 'focusin']
-        });
-      } else {
-        await rpc('act', { id: sem.id, fn: 'focus' });
-        await rpc('act', { id: sem.id, fn: 'click' });
-      }
-      await sleep(75);
-      const postFocus = (await rpc('query', { sel })).filter(el => !inDialog(el));
-      if (postFocus.length) sem = postFocus.pop();
-      hostIn = await findLiveTextHostInput();
-      natSem = await findNativeSemInput(sem);
+    const vh = staxInfo.vh || 800;
+    if (sem.rect.y < 20 || sem.rect.y + sem.rect.h > vh - 20) {
+      await rpc('act', { id: sem.id, fn: 'scroll' });
+      await sleep(50);
     }
 
-    let target = hostIn || natSem;
-    if (!target) throw new Error('Could not activate input: ' + ariaLabel);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const otherRect = await defocusInput(ariaLabel);
 
-    dlog('setInput:activated', {
-      ariaLabel,
-      tapped,
-      viaHost: !!hostIn,
-      targetTag: target.tag,
-      beforeVal: target.val
-    });
+      const curMatches = (await rpc('query', { sel })).filter(el => !inDialog(el));
+      if (!curMatches.length) throw new Error('Lost input element: ' + ariaLabel);
+      sem = curMatches.pop();
 
-    await rpc('act', {
-      id: target.id,
-      fn: 'setVal',
-      val: strVal,
-      events: ['input', 'change']
-    });
-    await sleep(75);
-
-    const lateHost = await findLiveTextHostInput();
-    if (lateHost && (lateHost.id !== target.id || lateHost.val !== strVal)) {
-      target = lateHost;
-      await rpc('act', {
-        id: target.id,
-        fn: 'setVal',
-        val: strVal,
-        events: ['input', 'change']
-      });
-      await sleep(75);
-    } else if (!lateHost) {
-      const postWrite = (await rpc('query', { sel })).filter(el => !inDialog(el));
-      const latestSem = postWrite.length ? postWrite.pop() : sem;
-      const checkSem = await findNativeSemInput(latestSem);
-      if (checkSem && checkSem.val !== strVal) {
-        dlog('setInput:retryWrite', { ariaLabel, sawVal: checkSem.val });
-        target = checkSem;
-        await rpc('act', {
-          id: target.id,
-          fn: 'setVal',
-          val: strVal,
-          events: ['input', 'change']
-        });
-        await sleep(75);
+      const cx = Math.round(sem.rect.x + sem.rect.w / 2);
+      const cy = Math.round(sem.rect.y + sem.rect.h / 2);
+      if (sem.rect.w > 0 && sem.rect.h > 0) {
+        await tapFlutterCanvasAt(cx, cy);
       }
+
+      const postTap = (await rpc('query', { sel })).filter(el => !inDialog(el));
+      if (postTap.length) {
+        const sem2 = postTap.pop();
+        if (sem2.tag === 'INPUT' || sem2.tag === 'TEXTAREA') {
+          await rpc('act', { id: sem2.id, fn: 'focus' });
+          await rpc('act', { id: sem2.id, fn: 'click' });
+          await rpc('act', {
+            id: sem2.id,
+            fn: 'setVal',
+            val: sem2.val,
+            events: ['focus', 'focusin']
+          });
+        } else {
+          await rpc('act', { id: sem2.id, fn: 'focus' });
+          await rpc('act', { id: sem2.id, fn: 'click' });
+          const inner = await rpc('query', { sel: 'input, textarea', rootId: sem2.id, limit: 3 });
+          if (inner.length) {
+            await rpc('act', { id: inner[0].id, fn: 'focus' });
+            await rpc('act', { id: inner[0].id, fn: 'click' });
+            await rpc('act', {
+              id: inner[0].id,
+              fn: 'setVal',
+              val: inner[0].val,
+              events: ['focus', 'focusin']
+            });
+          }
+        }
+      }
+
+      await sleep(85 + attempt * 60);
+
+      let wroteToHost = false;
+      for (let p = 0; p < 7; p++) {
+        const hostIns = await rpc('query', {
+          sel: 'flt-text-editing-host input, flt-text-editing-host textarea',
+          limit: 10
+        });
+        const nonFilter = hostIns.filter(el => el.conn && !isFilterInput(el));
+        const matchedHost = nonFilter.filter(el =>
+          (!otherRect || !overlapsField(el.rect, otherRect)) &&
+          (overlapsField(el.rect, sem.rect) || (el.rect.w <= 2 && el.rect.h <= 2))
+        );
+        if (matchedHost.length) {
+          const hostTarget = matchedHost.pop();
+          await rpc('act', {
+            id: hostTarget.id,
+            fn: 'setVal',
+            val: strVal,
+            events: ['input', 'change']
+          });
+          wroteToHost = true;
+          dlog('setInput:wroteHost', { ariaLabel, attempt, rect: hostTarget.rect });
+          break;
+        }
+        if (!nonFilter.length && p >= 1) break;
+        await sleep(35);
+      }
+
+      const natMatches = (await rpc('query', { sel: natSel })).filter(el => !inDialog(el));
+      let wroteToNat = false;
+      if (natMatches.length) {
+        const natTarget = natMatches.pop();
+        if (!wroteToHost || natTarget.val !== strVal) {
+          await rpc('act', {
+            id: natTarget.id,
+            fn: 'setVal',
+            val: strVal,
+            events: ['input', 'change']
+          });
+          wroteToNat = true;
+          dlog('setInput:wroteNat', { ariaLabel, attempt });
+        }
+      } else if (!wroteToHost) {
+        const curSem = (await rpc('query', { sel })).filter(el => !inDialog(el)).pop();
+        if (curSem) {
+          const inner = await rpc('query', { sel: 'input, textarea', rootId: curSem.id, limit: 3 });
+          if (inner.length) {
+            await rpc('act', {
+              id: inner[0].id,
+              fn: 'setVal',
+              val: strVal,
+              events: ['input', 'change']
+            });
+            wroteToNat = true;
+            dlog('setInput:wroteInner', { ariaLabel, attempt });
+          }
+        }
+      }
+
+      if (!wroteToHost && !wroteToNat) {
+        dlog('setInput:noTargetYet', { ariaLabel, attempt });
+        continue;
+      }
+
+      await sleep(65);
+      await defocusInput(ariaLabel);
+      await sleep(45);
+
+      const sawVal = await readSemanticsInputValue(ariaLabel);
+      dlog('setInput:verify', { ariaLabel, attempt, expected: strVal, saw: sawVal });
+      if (sawVal === null || sawVal === strVal) break;
     }
 
-    try {
-      await rpc('act', {
-        id: target.id,
-        fn: 'setVal',
-        val: strVal,
-        events: ['change', 'blur', 'focusout']
-      });
-      await rpc('act', { id: target.id, fn: 'blur' });
-    } catch (e) {}
-    await sleep(50);
     await waitForFlutterReady(2000);
   }
 
@@ -414,8 +493,12 @@
       return;
     }
 
-    await rpc('act', { id: btn.id, fn: 'scroll' });
-    await sleep(30);
+    const vh = staxInfo.vh || 800;
+    if (btn.rect.y < 20 || btn.rect.y + btn.rect.h > vh - 20) {
+      await rpc('act', { id: btn.id, fn: 'scroll' });
+      await sleep(30);
+      btn = (await findDropdownBtn(fieldLabel, false)) || btn;
+    }
     await rpc('act', { id: btn.id, fn: 'click' });
 
     const fp = escAttr(filterPlaceholder);
@@ -485,12 +568,9 @@
       prepPromise = (async () => {
         staxInfo = await rpc('info');
         await enableFlutterSemantics();
-        const pLb = escAttr(staxFields.prefixInput || 'Call No. Prefix');
+        const pLb = staxFields.prefixInput || 'Call No. Prefix';
         const cLb = staxFields.circDropdown || 'Item Circulation Class';
-        const pEls = await rpc('query', {
-          sel: 'flt-semantics input[aria-label="' + pLb + '"], flt-semantics[aria-label="' + pLb + '"]',
-          limit: 3
-        });
+        const pEls = await rpc('query', { sel: inputSelFor(pLb), limit: 3 });
         const cBtn = await findDropdownBtn(cLb, false);
         const ok = pEls.length > 0 && !!cBtn;
         dlog('prepare:done', { ok, prefixFound: pEls.length > 0, circFound: !!cBtn, bridgeVer: staxInfo.ver || 1 });
@@ -509,7 +589,7 @@
       : 'Applying Stax fields...';
     await rpc('toast', { msg: startMsg, bg: 'rgb(11,61,145)' });
     await rpc('act', { fn: 'winFocus' });
-    await sleep(80);
+    await sleep(60);
 
     try {
       if (prepPromise) await prepPromise;
