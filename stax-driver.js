@@ -5,7 +5,7 @@
   const debugLog = [];
   const pending = new Map();
   let reqSeq = 1;
-  let staxInfo = { url: STAX_ORIGIN, vw: 0, vh: 0, ua: navigator.userAgent };
+  let staxInfo = { url: STAX_ORIGIN, vw: 0, vh: 0, ua: navigator.userAgent, ver: 1 };
   let prepPromise = null;
 
   function dlog(step, data) {
@@ -17,9 +17,10 @@
 
   window.addEventListener('message', e => {
     if (e.origin !== STAX_ORIGIN || !e.data || !e.data.__stax) return;
-    const waiter = pending.get(e.data.id);
-    if (!waiter) return;
-    pending.delete(e.data.id);
+    const q = pending.get(e.data.id);
+    if (!q || !q.length) return;
+    const waiter = q.shift();
+    if (!q.length) pending.delete(e.data.id);
     clearTimeout(waiter.timer);
     if (e.data.ok) waiter.resolve(e.data.res);
     else waiter.reject(new Error(e.data.err || 'Bridge command failed'));
@@ -27,18 +28,31 @@
 
   function rpc(cmd, params = {}, timeoutMs = 6000) {
     if (!window.opener) return Promise.reject(new Error('Not connected to a Stax tab.'));
-    const id = reqSeq++;
+    const wireId = (cmd === 'act' && params.fn !== 'winFocus')
+      ? (params.id ? params.id : 0)
+      : 'r' + (reqSeq++);
+    const msg = Object.assign({}, params, { __stax: 1, cmd, id: wireId });
+    if (cmd === 'act' && params.id !== undefined) msg.elId = params.id;
+
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error('Timed out waiting for Stax tab (' + cmd + ').'));
+        const q = pending.get(wireId);
+        if (q) {
+          const idx = q.indexOf(waiter);
+          if (idx !== -1) q.splice(idx, 1);
+          if (!q.length) pending.delete(wireId);
+        }
+        reject(new Error('Timed out waiting for Stax tab (' + cmd + (params.fn ? ':' + params.fn : '') + ').'));
       }, timeoutMs);
-      pending.set(id, { resolve, reject, timer });
-      window.opener.postMessage(Object.assign({ __stax: 1, id, cmd }, params), STAX_ORIGIN);
+      const waiter = { resolve, reject, timer };
+      if (!pending.has(wireId)) pending.set(wireId, []);
+      pending.get(wireId).push(waiter);
+      window.opener.postMessage(msg, STAX_ORIGIN);
     });
   }
 
   const escAttr = s => String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const norm = s => String(s || '').replace(/\u00a0/g, ' ').trim();
 
   function inDialog(el) {
     if (!el) return false;
@@ -53,7 +67,7 @@
       (list || []).forEach(s => {
         if (!s) return;
         String(s).split(/\r?\n/).forEach(line => {
-          const t = line.trim();
+          const t = norm(line);
           if (t && res[res.length - 1] !== t) res.push(t);
         });
       });
@@ -100,12 +114,12 @@
       const dlgs = await rpc('query', { sel: 'flt-semantics[role="dialog"]', limit: 3 });
       if (!dlgs.length) return;
       const dlg = dlgs[0];
-      dlog('dismissDialog:found', { attempt, text: (dlg.txt || '').trim().slice(0, 80) });
+      dlog('dismissDialog:found', { attempt, text: norm(dlg.txt).slice(0, 80) });
       const btns = await rpc('query', { sel: 'flt-semantics[role="button"]', rootId: dlg.id, limit: 20 });
       const closeBtn =
         btns.find(b => /close|cancel|dismiss/i.test(((b.at && b.at['aria-label']) || '') + ' ' + (b.txt || ''))) ||
         btns.find(b => {
-          const lb = (((b.at && b.at['aria-label']) || '') + (b.txt || '')).trim();
+          const lb = norm(((b.at && b.at['aria-label']) || '') + (b.txt || ''));
           return !lb && b.rect.w > 0 && b.rect.w <= 48 && b.rect.h > 0 && b.rect.h <= 48;
         });
 
@@ -136,8 +150,8 @@
   function isDropdownForField(el, fieldLabel) {
     if (!el || inDialog(el)) return false;
     const lines = extractLines(el);
-    const t = (el.txt || '').trim();
-    const a = ((el.at && el.at['aria-label']) || '').trim();
+    const t = norm(el.txt);
+    const a = norm(el.at && el.at['aria-label']);
     return (
       lines[0] === fieldLabel ||
       (lines[0] && lines[0].startsWith(fieldLabel + ',')) ||
@@ -164,6 +178,21 @@
     return matches.pop() || null;
   }
 
+  async function resolveActiveInput(sem, isNat) {
+    const act = await rpc('active');
+    if (
+      act &&
+      (act.tag === 'INPUT' || act.tag === 'TEXTAREA') &&
+      Array.isArray(act.anc) &&
+      act.anc.some(a => (a.tag || '').toUpperCase() === 'FLT-TEXT-EDITING-HOST')
+    ) {
+      return act.id;
+    }
+    if (isNat) return sem.id;
+    const inner = await rpc('query', { sel: 'input, textarea', rootId: sem.id, limit: 3 });
+    return inner.length ? inner[0].id : null;
+  }
+
   async function setFlutterInput(ariaLabel, val) {
     dlog('setInput:start', { ariaLabel, val });
     await waitForFlutterReady(3000);
@@ -186,26 +215,17 @@
     await sleep(30);
     const isNat = sem.tag === 'INPUT' || sem.tag === 'TEXTAREA';
     await rpc('act', { id: sem.id, fn: 'focus' });
-    let act = await rpc('active');
+    const act = await rpc('active');
     if (!isNat && (!act || act.id !== sem.id)) {
       await rpc('act', { id: sem.id, fn: 'click' });
     }
     await sleep(60);
 
-    act = await rpc('active');
-    let targetId = null;
-    if (
-      act &&
-      (act.tag === 'INPUT' || act.tag === 'TEXTAREA') &&
-      Array.isArray(act.anc) &&
-      act.anc.some(a => a.tag === 'FLT-TEXT-EDITING-HOST')
-    ) {
-      targetId = act.id;
-    } else if (isNat) {
-      targetId = sem.id;
-    } else {
-      const inner = await rpc('query', { sel: 'input, textarea', rootId: sem.id, limit: 3 });
-      if (inner.length) targetId = inner[0].id;
+    let targetId = await resolveActiveInput(sem, isNat);
+    if (!targetId && !isNat) {
+      await rpc('act', { id: sem.id, fn: 'click' });
+      await sleep(80);
+      targetId = await resolveActiveInput(sem, isNat);
     }
     if (!targetId) throw new Error('Could not activate input: ' + ariaLabel);
 
@@ -217,13 +237,14 @@
   }
 
   async function findOptionInOpenMenu(optionLabel, btnId, allowAnyLine = false) {
+    const target = norm(optionLabel);
     const isMatch = el => {
       if (!el || el.id === btnId || el.hasIn) return false;
       const rl = (el.at && el.at.role) || '';
       if (rl === 'menu' || rl === 'listbox' || rl === 'dialog' || rl === 'textbox') return false;
       const lines = extractLines(el);
       if (!lines.length) return false;
-      return lines[0] === optionLabel || (allowAnyLine && lines.includes(optionLabel));
+      return lines[0] === target || (allowAnyLine && lines.includes(target));
     };
 
     const items = await rpc('query', {
@@ -233,7 +254,7 @@
     if (hit) return hit;
 
     const fallback = await rpc('query', {
-      sel: 'flt-semantics[role="menu"] flt-semantics, flt-semantics[role="listbox"] flt-semantics, flt-semantics[role="dialog"] flt-semantics[role="button"]'
+      sel: 'flt-semantics[role="menu"] flt-semantics, flt-semantics[role="listbox"] flt-semantics, flt-semantics[role="button"]'
     });
     return fallback.filter(el => el.vis && el.kids <= 4).find(isMatch) || null;
   }
@@ -256,7 +277,7 @@
     }
 
     const bLines = extractLines(btn);
-    const cur = ((btn.txt || (btn.at && btn.at['aria-label'])) || '').trim();
+    const cur = norm(btn.txt || (btn.at && btn.at['aria-label']));
     if (
       (bLines[0] === fieldLabel && bLines[1] === optionLabel) ||
       cur === fieldLabel + '\n' + optionLabel ||
@@ -346,7 +367,7 @@
         });
         const cBtn = await findDropdownBtn(cLb, false);
         const ok = pEls.length > 0 && !!cBtn;
-        dlog('prepare:done', { ok, prefixFound: pEls.length > 0, circFound: !!cBtn });
+        dlog('prepare:done', { ok, prefixFound: pEls.length > 0, circFound: !!cBtn, bridgeVer: staxInfo.ver || 1 });
         return { ok };
       })();
     }
@@ -354,6 +375,9 @@
   }
 
   async function applySelection({ steps, save, isRepeat = false, label = '' }) {
+    if (!staxInfo.vw) {
+      try { staxInfo = await rpc('info'); } catch (e) {}
+    }
     const startMsg = isRepeat
       ? 'Repeating: ' + (label || 'last selection')
       : 'Applying Stax fields...';
@@ -394,6 +418,7 @@
       'Time: ' + new Date().toISOString(),
       'Stax URL: ' + (staxInfo.url || 'unknown'),
       'Stax Viewport: ' + staxInfo.vw + 'x' + staxInfo.vh,
+      'Bridge Version: ' + (staxInfo.ver || 1),
       'UserAgent: ' + (staxInfo.ua || navigator.userAgent),
       'Error: ' + (errMsg || 'None'),
       '---------------------------------'
