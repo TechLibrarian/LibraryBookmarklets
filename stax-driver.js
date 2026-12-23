@@ -8,6 +8,10 @@
   let staxInfo = { url: STAX_ORIGIN, vw: 0, vh: 0, ua: navigator.userAgent, ver: 1 };
   let prepPromise = null;
 
+  const HOST_EDIT_SEL =
+    'flt-text-editing-host input:not([type="submit"]):not(.submitBtn):not([style*="-9999px"]), ' +
+    'flt-text-editing-host textarea:not([style*="-9999px"])';
+
   function dlog(step, data) {
     const entry = { t: Date.now() - startTime, step };
     if (data !== undefined) entry.data = data;
@@ -64,6 +68,27 @@
     if (!el) return false;
     const ph = norm(el.ph || (el.at && el.at.placeholder));
     return ph === filterPlaceholder || /filter list/i.test(ph);
+  }
+
+  function isLiveEditingHostInput(el) {
+    if (!el || !el.conn) return false;
+    const tp = ((el.at && el.at.type) || '').toLowerCase();
+    const cls = (el.at && el.at.class) || '';
+    const st = (el.at && el.at.style) || '';
+    if (tp === 'submit' || tp === 'button' || tp === 'hidden') return false;
+    if (/\bsubmitBtn\b/.test(cls)) return false;
+    if (/-9999px/.test(st)) return false;
+    if (el.rect.x < -50 || el.rect.y < -50) return false;
+    if (isFilterInput(el)) return false;
+    const ph = norm(el.ph || (el.at && el.at.placeholder));
+    if (/^search\.{0,3}$/i.test(ph)) return false;
+    return true;
+  }
+
+  function pointNearRect(px, py, r, pad = 8) {
+    return !!r && r.w > 0 && r.h > 0 &&
+      px >= r.x - pad && px <= r.x + r.w + pad &&
+      py >= r.y - pad && py <= r.y + r.h + pad;
   }
 
   function overlapsField(a, b) {
@@ -303,10 +328,11 @@
 
   async function setFlutterInput(ariaLabel, val) {
     const strVal = String(val ?? '');
-    dlog('setInput:start', { ariaLabel, val: strVal });
     await waitForFlutterReady(3000);
     const sel = inputSelFor(ariaLabel);
     const natSel = nativeInputSelFor(ariaLabel);
+    const beforeVal = await readSemanticsInputValue(ariaLabel);
+    dlog('setInput:start', { ariaLabel, val: strVal, before: beforeVal });
 
     let sem = null;
     for (let i = 0; i < 40; i++) {
@@ -367,16 +393,17 @@
       await sleep(85 + attempt * 60);
 
       let wroteToHost = false;
-      for (let p = 0; p < 7; p++) {
-        const hostIns = await rpc('query', {
-          sel: 'flt-text-editing-host input, flt-text-editing-host textarea',
-          limit: 10
+      for (let p = 0; p < 12; p++) {
+        const hostIns = await rpc('query', { sel: HOST_EDIT_SEL });
+        const liveIns = hostIns.filter(isLiveEditingHostInput);
+        const matchedHost = liveIns.filter(el => {
+          if (otherRect && overlapsField(el.rect, otherRect)) return false;
+          if (overlapsField(el.rect, sem.rect)) return true;
+          if (el.rect.w <= 2 && el.rect.h <= 2 && pointNearRect(el.rect.x, el.rect.y, sem.rect)) {
+            return true;
+          }
+          return false;
         });
-        const nonFilter = hostIns.filter(el => el.conn && !isFilterInput(el));
-        const matchedHost = nonFilter.filter(el =>
-          (!otherRect || !overlapsField(el.rect, otherRect)) &&
-          (overlapsField(el.rect, sem.rect) || (el.rect.w <= 2 && el.rect.h <= 2))
-        );
         if (matchedHost.length) {
           const hostTarget = matchedHost.pop();
           await rpc('act', {
@@ -386,18 +413,17 @@
             events: ['input', 'change']
           });
           wroteToHost = true;
-          dlog('setInput:wroteHost', { ariaLabel, attempt, rect: hostTarget.rect });
+          dlog('setInput:wroteHost', { ariaLabel, attempt, poll: p, rect: hostTarget.rect });
           break;
         }
-        if (!nonFilter.length && p >= 1) break;
         await sleep(35);
       }
 
-      const natMatches = (await rpc('query', { sel: natSel })).filter(el => !inDialog(el));
       let wroteToNat = false;
-      if (natMatches.length) {
-        const natTarget = natMatches.pop();
-        if (!wroteToHost || natTarget.val !== strVal) {
+      if (!wroteToHost && attempt === 2) {
+        const natMatches = (await rpc('query', { sel: natSel })).filter(el => !inDialog(el));
+        if (natMatches.length) {
+          const natTarget = natMatches.pop();
           await rpc('act', {
             id: natTarget.id,
             fn: 'setVal',
@@ -405,21 +431,21 @@
             events: ['input', 'change']
           });
           wroteToNat = true;
-          dlog('setInput:wroteNat', { ariaLabel, attempt });
-        }
-      } else if (!wroteToHost) {
-        const curSem = (await rpc('query', { sel })).filter(el => !inDialog(el)).pop();
-        if (curSem) {
-          const inner = await rpc('query', { sel: 'input, textarea', rootId: curSem.id, limit: 3 });
-          if (inner.length) {
-            await rpc('act', {
-              id: inner[0].id,
-              fn: 'setVal',
-              val: strVal,
-              events: ['input', 'change']
-            });
-            wroteToNat = true;
-            dlog('setInput:wroteInner', { ariaLabel, attempt });
+          dlog('setInput:wroteNatFallback', { ariaLabel, attempt });
+        } else {
+          const curSem = (await rpc('query', { sel })).filter(el => !inDialog(el)).pop();
+          if (curSem) {
+            const inner = await rpc('query', { sel: 'input, textarea', rootId: curSem.id, limit: 3 });
+            if (inner.length) {
+              await rpc('act', {
+                id: inner[0].id,
+                fn: 'setVal',
+                val: strVal,
+                events: ['input', 'change']
+              });
+              wroteToNat = true;
+              dlog('setInput:wroteInnerFallback', { ariaLabel, attempt });
+            }
           }
         }
       }
@@ -431,11 +457,17 @@
 
       await sleep(65);
       await defocusInput(ariaLabel);
-      await sleep(45);
+      await sleep(55);
 
       const sawVal = await readSemanticsInputValue(ariaLabel);
       dlog('setInput:verify', { ariaLabel, attempt, expected: strVal, saw: sawVal });
-      if (sawVal === null || sawVal === strVal) break;
+      if (
+        sawVal === strVal ||
+        (sawVal !== null && norm(sawVal) === norm(strVal)) ||
+        (sawVal === null && wroteToHost)
+      ) {
+        break;
+      }
     }
 
     await waitForFlutterReady(2000);
@@ -502,7 +534,9 @@
     await rpc('act', { id: btn.id, fn: 'click' });
 
     const fp = escAttr(filterPlaceholder);
-    const filterSel = 'textarea[placeholder="' + fp + '"], input[placeholder="' + fp + '"]';
+    const filterSel =
+      'textarea[placeholder="' + fp + '"]:not([style*="-9999px"]), ' +
+      'input[placeholder="' + fp + '"]:not([style*="-9999px"])';
 
     for (let i = 0; i < 20; i++) {
       await sleep(50);
@@ -519,7 +553,7 @@
 
     if (!item) {
       const act = await rpc('active');
-      let fBox = (act && act.ph === filterPlaceholder) ? act : null;
+      let fBox = (act && act.ph === filterPlaceholder && isLiveEditingHostInput(act)) ? act : null;
       if (!fBox) {
         const allF = await rpc('query', { sel: filterSel });
         fBox = allF.filter(f => f.vis).pop() || null;
