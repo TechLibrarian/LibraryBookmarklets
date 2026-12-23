@@ -178,7 +178,7 @@
     return matches.pop() || null;
   }
 
-  async function resolveActiveInput(sem, isNat) {
+  async function findLiveTextHostInput() {
     const act = await rpc('active');
     if (
       act &&
@@ -186,15 +186,68 @@
       Array.isArray(act.anc) &&
       act.anc.some(a => (a.tag || '').toUpperCase() === 'FLT-TEXT-EDITING-HOST')
     ) {
-      return act.id;
+      return act;
     }
-    if (isNat) return sem.id;
+    const hostIns = await rpc('query', {
+      sel: 'flt-text-editing-host input, flt-text-editing-host textarea',
+      limit: 5
+    });
+    return hostIns.pop() || null;
+  }
+
+  async function findNativeSemInput(sem) {
+    if (!sem) return null;
+    if (sem.tag === 'INPUT' || sem.tag === 'TEXTAREA') return sem;
     const inner = await rpc('query', { sel: 'input, textarea', rootId: sem.id, limit: 3 });
-    return inner.length ? inner[0].id : null;
+    return inner.length ? inner[0] : null;
+  }
+
+  async function tapFlutterCanvasAt(cx, cy) {
+    const surfaces = await rpc('query', {
+      sel: 'canvas, flt-scene-host, flt-canvas-container',
+      limit: 10
+    });
+    let surf = surfaces.find(s =>
+      s.tag === 'CANVAS' &&
+      s.vis &&
+      cx >= s.rect.x && cx <= s.rect.x + s.rect.w &&
+      cy >= s.rect.y && cy <= s.rect.y + s.rect.h
+    ) || surfaces.find(s => s.vis) || surfaces[0] || null;
+
+    if (!surf) {
+      surf = await rpc('fromPoint', { x: cx, y: cy });
+    }
+    if (!surf || !surf.id) return false;
+
+    const baseInit = {
+      pointerId: 1,
+      pointerType: 'mouse',
+      isPrimary: true,
+      clientX: cx,
+      clientY: cy,
+      screenX: cx,
+      screenY: cy,
+      button: 0
+    };
+    await rpc('act', {
+      id: surf.id,
+      fn: 'mouse',
+      events: ['pointerdown', 'mousedown'],
+      init: Object.assign({}, baseInit, { buttons: 1 })
+    });
+    await sleep(30);
+    await rpc('act', {
+      id: surf.id,
+      fn: 'mouse',
+      events: ['pointerup', 'mouseup', 'click'],
+      init: Object.assign({}, baseInit, { buttons: 0 })
+    });
+    return true;
   }
 
   async function setFlutterInput(ariaLabel, val) {
-    dlog('setInput:start', { ariaLabel, val });
+    const strVal = String(val ?? '');
+    dlog('setInput:start', { ariaLabel, val: strVal });
     await waitForFlutterReady(3000);
     const q = escAttr(ariaLabel);
     const sel =
@@ -212,27 +265,100 @@
     if (!sem) throw new Error('Could not find input: ' + ariaLabel);
 
     await rpc('act', { id: sem.id, fn: 'scroll' });
-    await sleep(30);
-    const isNat = sem.tag === 'INPUT' || sem.tag === 'TEXTAREA';
-    await rpc('act', { id: sem.id, fn: 'focus' });
-    const act = await rpc('active');
-    if (!isNat && (!act || act.id !== sem.id)) {
-      await rpc('act', { id: sem.id, fn: 'click' });
-    }
-    await sleep(60);
+    await sleep(40);
 
-    let targetId = await resolveActiveInput(sem, isNat);
-    if (!targetId && !isNat) {
-      await rpc('act', { id: sem.id, fn: 'click' });
-      await sleep(80);
-      targetId = await resolveActiveInput(sem, isNat);
-    }
-    if (!targetId) throw new Error('Could not activate input: ' + ariaLabel);
+    const scrolled = (await rpc('query', { sel })).filter(el => !inDialog(el));
+    if (scrolled.length) sem = scrolled.pop();
 
-    await rpc('act', { id: targetId, fn: 'setVal', val });
-    await sleep(60);
-    await rpc('act', { id: targetId, fn: 'blur' });
-    await sleep(60);
+    const cx = Math.round(sem.rect.x + sem.rect.w / 2);
+    const cy = Math.round(sem.rect.y + sem.rect.h / 2);
+
+    const tapped = (sem.rect.w > 0 && sem.rect.h > 0)
+      ? await tapFlutterCanvasAt(cx, cy)
+      : false;
+    await sleep(75);
+
+    const postTap = (await rpc('query', { sel })).filter(el => !inDialog(el));
+    if (postTap.length) sem = postTap.pop();
+
+    let hostIn = await findLiveTextHostInput();
+    let natSem = await findNativeSemInput(sem);
+
+    if (!hostIn) {
+      if (natSem) {
+        await rpc('act', {
+          id: natSem.id,
+          fn: 'setVal',
+          val: natSem.val,
+          events: ['focus', 'focusin']
+        });
+      } else {
+        await rpc('act', { id: sem.id, fn: 'focus' });
+        await rpc('act', { id: sem.id, fn: 'click' });
+      }
+      await sleep(75);
+      const postFocus = (await rpc('query', { sel })).filter(el => !inDialog(el));
+      if (postFocus.length) sem = postFocus.pop();
+      hostIn = await findLiveTextHostInput();
+      natSem = await findNativeSemInput(sem);
+    }
+
+    let target = hostIn || natSem;
+    if (!target) throw new Error('Could not activate input: ' + ariaLabel);
+
+    dlog('setInput:activated', {
+      ariaLabel,
+      tapped,
+      viaHost: !!hostIn,
+      targetTag: target.tag,
+      beforeVal: target.val
+    });
+
+    await rpc('act', {
+      id: target.id,
+      fn: 'setVal',
+      val: strVal,
+      events: ['input', 'change']
+    });
+    await sleep(75);
+
+    const lateHost = await findLiveTextHostInput();
+    if (lateHost && (lateHost.id !== target.id || lateHost.val !== strVal)) {
+      target = lateHost;
+      await rpc('act', {
+        id: target.id,
+        fn: 'setVal',
+        val: strVal,
+        events: ['input', 'change']
+      });
+      await sleep(75);
+    } else if (!lateHost) {
+      const postWrite = (await rpc('query', { sel })).filter(el => !inDialog(el));
+      const latestSem = postWrite.length ? postWrite.pop() : sem;
+      const checkSem = await findNativeSemInput(latestSem);
+      if (checkSem && checkSem.val !== strVal) {
+        dlog('setInput:retryWrite', { ariaLabel, sawVal: checkSem.val });
+        target = checkSem;
+        await rpc('act', {
+          id: target.id,
+          fn: 'setVal',
+          val: strVal,
+          events: ['input', 'change']
+        });
+        await sleep(75);
+      }
+    }
+
+    try {
+      await rpc('act', {
+        id: target.id,
+        fn: 'setVal',
+        val: strVal,
+        events: ['change', 'blur', 'focusout']
+      });
+      await rpc('act', { id: target.id, fn: 'blur' });
+    } catch (e) {}
+    await sleep(50);
     await waitForFlutterReady(2000);
   }
 
